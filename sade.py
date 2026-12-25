@@ -1,4 +1,4 @@
-"""Sade 0.1 · offline stereo rain prototype. Run python sade.py with NumPy, SciPy and FFmpeg."""
+"""Sade 0.2 · offline stereo rain prototype. Run python sade.py with NumPy, SciPy and FFmpeg."""
 import subprocess
 import numpy as np
 from scipy import signal
@@ -9,8 +9,12 @@ N = RATE * SECONDS
 # Relative energy in frequency bands starting at 40, 200, 500, 1000, 2000, 4000, 8000 Hz.
 # Approximate targets from Freesound previews. No recordings needed at runtime.
 TARGET = {
-    "Teltta": [-13, -8, -6, -6.7, -8, -11, -12],  # Bronxio 397916
-    "Pelti": [-23, -15, -6, -3.6, -7, -13.5, -16],  # digifishmusic 23087
+    "Teltta": [-11, -5, -5, -8, -11, -15, -17],  # Bronxio 397916
+    "Pelti": [-18, -12, -6, -4, -7, -11, -14],  # digifishmusic 23087
+    "Purkki": [-22, -13, -4, -5, -8, -13, -17],
+    "Tynnyri": [-5, -5, -8, -10, -12, -16, -18],
+    "Romu": [-10, -8, -8, -6, -6, -9, -15],
+    "Outo": [-12, -6, -6, -6, -9, -11, -14],
     "Vesi": [-6, -7.6, -10, -7.5, -9, -14, -10],  # Mjeno 399281
 }
 
@@ -27,20 +31,64 @@ def rain(seed):
     return intensity, list(zip(hits, sizes, positions))
 
 
+def scrap(size, rng):
+    # Small fragments make short ticks. Larger pieces bounce with the same modes.
+    if size < .50:
+        t = np.arange(600) / RATE
+        return .25*rng.standard_normal(len(t))*np.exp(-t/.001)
+    t = np.arange(9600) / RATE
+    base = rng.uniform(580, 1650) if size < .66 else rng.uniform(105, 370)
+    ring = np.zeros_like(t)
+    for ratio in [1, 1.53, 2.71, 4.12, 6.37]:
+        freq = base * ratio * rng.uniform(.92, 1.08)
+        decay = rng.uniform(.017, .054)
+        ring += np.sin(2*np.pi*freq*t)*np.exp(-t/decay)/np.sqrt(ratio)
+    ring += rng.standard_normal(len(t))*np.exp(-t/.003)
+    result = np.zeros(20400)
+    gap = rng.uniform(.035, .105)
+    start = 0
+    for bounce in range(rng.integers(2, 5)):
+        result[start:start+len(t)] += ring * .54**bounce
+        start += int(RATE*gap)
+        gap *= rng.uniform(.42, .65)
+    return result
+
+
 def impact(surface, size, rng):
+    if surface == "Romu":
+        return scrap(size, rng)
     # The diffuse part of each impact and the object's vibration decay separately.
     t = np.arange(4800) / RATE
     noise = rng.standard_normal(len(t))
     pitch = rng.uniform(.86, 1.15) * (1.2 - .48*size)
     if surface == "Teltta":
-        body = np.sin(2*np.pi*470*pitch*t)
-        return (noise + .65*body) * np.exp(-t/(.003 + .006*size))
+        # A soft attack and dropping pitch as the fabric relaxes.
+        phase = pitch * (315*t + .95*(1-np.exp(-t/.003)))
+        body = np.sin(2*np.pi*phase) + .36*np.sin(2*np.pi*1.63*phase)
+        attack = 1 - np.exp(-t/.00065)
+        return attack*(noise*np.exp(-t/.003) + size*body*np.exp(-t/.008))
     if surface == "Pelti":
-        modes = np.array([846, 963, 1070, 1280, 1490, 1740, 2430, 3370])
-        weights = rng.normal(0, .16, len(modes))
-        freq = modes * rng.uniform(.86, 1.14)
-        ring = (weights[:, None]*np.sin(2*np.pi*freq[:, None]*t)).sum(axis=0)
-        return noise*np.exp(-t/.002) + ring*np.exp(-t/(.003 + .005*size))
+        # Short clusters of broad resonances with a noisy contact tail.
+        modes = rng.uniform([620, 920, 1370, 2100], [930, 1350, 2100, 3600])
+        ring = sum(np.sin(2*np.pi*f*t) for f in modes)
+        return (noise + .13*ring)*np.exp(-t/(.0025 + .003*size))
+    if surface in ("Purkki", "Tynnyri"):
+        # Fixed wall modes, different excitation for each point of contact.
+        if surface == "Purkki":
+            modes, decay = [574, 858, 1321, 2027, 3197], .022
+        else:
+            modes, decay = [114, 198, 317, 518, 879], .038
+        hit = noise*np.exp(-t/.002)
+        for i, freq in enumerate(modes):
+            tone = np.sin(2*np.pi*freq*t)
+            hit += rng.normal(0, .35)*tone*np.exp(-t*(1+.35*i)/decay)
+        return hit
+    if surface == "Outo":
+        # The largest drops pull the resonance down, small ones bend upwards.
+        freq = 2500 * pitch * (1-size)
+        phase = freq*(t + (1-2*size)*5*t*t)
+        whistle = np.sin(2*np.pi*phase)*np.sin(2*np.pi*freq*.24*t)
+        return noise*np.exp(-t/.002) + whistle*np.exp(-t/.024)
     splash = noise * np.exp(-t/.004)
     if rng.random() < .19*size:
         delay = t - rng.uniform(.002, .009)
@@ -68,7 +116,11 @@ def render(surface, intensity, drops):
     rng = np.random.default_rng(815)
     spread, floor, exponent = {
         "Teltta": (.68, .10, 1.5),
-        "Pelti": (1.41, .083, 2.0),
+        "Pelti": (1.41, .11, 1.65),
+        "Purkki": (1.1, .10, 1.65),
+        "Tynnyri": (.9, .12, 1.65),
+        "Romu": (1.25, .055, 1.4),
+        "Outo": (1.2, .08, 1.8),
         "Vesi": (.78, .34, 1.6),
     }[surface]
     common = rng.standard_normal((N, 1))
@@ -95,7 +147,7 @@ def export(surface, sound):
     lufs = float(result.stderr.decode().rsplit("I:", 1)[1].split()[0])
     gain = min(-25-lufs, 0)
     subprocess.run(cmd + ["-v", "error", "-af", f"volume={gain}dB", "-b:a", "320k",
-                          "-y", f"Sade-01-{surface}.mp3"], input=pcm.tobytes(), check=True)
+                          "-y", f"Sade-02-{surface}.mp3"], input=pcm.tobytes(), check=True)
     print(surface, lufs + gain, "LUFS")
 
 
